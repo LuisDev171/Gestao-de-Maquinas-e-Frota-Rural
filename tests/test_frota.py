@@ -1,0 +1,108 @@
+import subprocess, time, json, sys, os, urllib.request
+from playwright.sync_api import sync_playwright
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+WEB, API = 8964, 8965
+procs = [subprocess.Popen([sys.executable, "-m", "http.server", str(WEB), "--bind", "127.0.0.1"], cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL),
+         subprocess.Popen([sys.executable, os.path.join(ROOT, "tests/mock_supabase.py"), str(API)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)]
+time.sleep(1.2)
+URL = f"http://127.0.0.1:{WEB}/index.html"
+errs, falhas = [], []
+def ok(c, m):
+    print(("OK   " if c else "FALHA ") + m)
+    if not c: falhas.append(m)
+def api(p): return json.load(urllib.request.urlopen(f"http://127.0.0.1:{API}{p}"))
+def abrir(ctx):
+    pg = ctx.new_page(); pg.set_default_timeout(6000); pg.on("pageerror", lambda e: errs.append(str(e)))
+    pg.on("console", lambda m: errs.append(m.text) if m.type == "error" and "Failed to load resource" not in m.text else None)
+    pg.on("dialog", lambda d: d.accept()); pg.clock.install(time="2026-12-26T12:00:00"); pg.goto(URL); pg.wait_for_selector("#app *"); return pg
+def cfg(ctx): ctx.route("**/js/config.js", lambda r: r.fulfill(content_type="application/javascript", body='window.AGRO_CONFIG={url:"http://127.0.0.1:%d",anon:"anon-key"};' % API))
+def txt(pg): return pg.inner_text("#app")
+def maq(pg, nome, ini="1000", iv="250", base="", un="h", tipo="Trator"):
+    pg.click("#abas [data-tab=frota]"); pg.click("[data-novamaq] >> nth=0"); pg.fill("#m-nome", nome); pg.select_option("#m-tipo", tipo); pg.select_option("#m-un", un); pg.fill("#m-ini", ini); pg.fill("#m-iv", iv); pg.fill("#m-base", base); pg.click("[data-salvarmaq]")
+def reg(pg, tipo, maquina=None, **k):
+    pg.click("#abas [data-tab=registrar]")
+    if maquina: pg.select_option("#r-maq", label=maquina)
+    pg.select_option("#r-tipo", tipo)
+    for f, v in k.items():
+        if f == "sub": pg.click(f"[data-sub={v}]")
+        else: pg.fill("#r-" + {"leitura": "leit", "descricao": "desc", "proxima": "prox"}.get(f, f), v)
+    pg.click("[data-salvarreg]")
+def sync_ok(pg): pg.wait_for_function("document.querySelector('#sync').textContent==='Sincronizado'", timeout=8000)
+
+with sync_playwright() as p:
+    b = p.chromium.launch()
+    ctx = b.new_context(viewport={"width": 390, "height": 844}); pg = abrir(ctx)
+    ok("Cadastre a primeira máquina" in txt(pg) and pg.is_hidden("#sync"), "local: tela vazia e sem chip")
+    pg.click("[data-novamaq] >> nth=0"); pg.click("[data-salvarmaq]"); ok("nome" in pg.inner_text("#erro"), "máquina sem nome é barrada")
+    pg.fill("#m-nome", "Trator Teste"); pg.fill("#m-ano", "1800"); pg.click("[data-salvarmaq]"); ok("Ano inválido" in pg.inner_text("#erro"), "ano inválido é barrado")
+    pg.fill("#m-ano", "2020"); pg.fill("#m-ini", "1000"); pg.fill("#m-iv", "250"); pg.click("[data-salvarmaq]"); ok("Trator Teste" in txt(pg) and "1.000 h" in txt(pg), "máquina salva com horímetro 1.000 h")
+    ok("Aos 1.250 h" in txt(pg) and "Faltam 250 h" in txt(pg), "primeira revisão = leitura + intervalo (1.250 h)")
+    maq(pg, "Trator Teste"); ok("Já existe" in pg.inner_text("#erro"), "nome repetido é barrado"); pg.click("[data-cancelar]")
+    maq(pg, '<img src=x onerror="window.__xss=1">', ini="10"); ok(pg.evaluate("window.__xss") is None and "<img" in txt(pg), "XSS escapado no nome")
+    pg.click("#abas [data-tab=frota]"); pg.fill("#busca", "Teste"); pg.click("[data-maq]")
+    # leituras
+    pg.click("[data-reg=horimetro]"); ok("Última: 1.000" in pg.get_attribute("#r-leit", "placeholder"), "registrar pelo botão da máquina")
+    pg.click("[data-salvarreg]"); ok("Digite a leitura" in pg.inner_text("#erro"), "leitura vazia é barrada")
+    pg.fill("#r-leit", "950"); pg.fill("#r-data", "2026-12-10"); pg.click("[data-salvarreg]"); ok("menor que 1.000" in pg.inner_text("#erro"), "leitura menor que a inicial é barrada")
+    pg.fill("#r-leit", "1100"); pg.fill("#r-data", "2027-01-05"); pg.click("[data-salvarreg]"); ok("futuro" in pg.inner_text("#erro"), "data futura é barrada")
+    pg.fill("#r-data", "2026-12-10"); pg.click("[data-salvarreg]"); ok("1.100 h" in txt(pg), "leitura 1.100 h salva")
+    reg(pg, "horimetro", "Trator Teste", leitura="1150", data="2026-12-20")
+    reg(pg, "horimetro", "Trator Teste", leitura="1200", data="2026-12-15"); ok("maior que 1.150" in pg.inner_text("#erro"), "leitura retroativa acima da posterior é barrada")
+    pg.fill("#r-leit", "1120"); pg.click("[data-salvarreg]"); ok("Registro salvo" in pg.inner_text("#toast"), "leitura retroativa entre as vizinhas é aceita")
+    # abastecimento e consumo
+    reg(pg, "abastecimento", "Trator Teste", leitura="1100", litros="", data="2026-12-10", valor="620"); ok("litros" in pg.inner_text("#erro").lower(), "abastecimento sem litros é barrado")
+    pg.fill("#r-litros", "100"); pg.click("[data-salvarreg]")
+    reg(pg, "abastecimento", "Trator Teste", leitura="1150", litros="500", data="2026-12-20", valor="3.100,00")
+    ok("10 L/h" in txt(pg), "consumo = 500 L ÷ 50 h = 10 L/h")
+    # manutenção e custo
+    reg(pg, "manutencao", "Trator Teste", leitura="1150", data="2026-12-20", descricao="Revisão de 250 h", valor="800"); ok("Aos 1.400 h" in txt(pg), "revisão preventiva sem 'próxima' = leitura + intervalo (1.400 h)")
+    t = txt(pg); ok("R$ 3.720,00" in t and "R$ 800,00" in t and "R$ 4.520,00" in t, "custos: combustível 3.720 + manutenção 800 = 4.520")
+    ok("R$ 30,13" in t, "custo por hora = 4.520 ÷ 150 h = R$ 30,13")
+    reg(pg, "manutencao", "Trator Teste", leitura="1160", sub="preventiva", descricao="x", proxima="1100", data="2026-12-21"); ok("depois da leitura" in pg.inner_text("#erro"), "próxima revisão antes da leitura é barrada")
+    pg.click("#abas [data-tab=frota]")
+    # alerta de revisão
+    reg(pg, "horimetro", "Trator Teste", leitura="1390", data="2026-12-24"); ok("Revisão próxima" in txt(pg) and "Faltam 10 h" in txt(pg), "faltam 10 h: revisão próxima")
+    ok("Alertas (" in pg.inner_text("#abas"), "aba Alertas mostra contagem")
+    reg(pg, "horimetro", "Trator Teste", leitura="1420", data="2026-12-25"); ok("Revisão vencida" in txt(pg) and "Vencida há 20 h" in txt(pg), "passou de 1.400: revisão vencida há 20 h")
+    pg.click("#abas [data-tab=alertas]"); ok("Revisão vencida" in txt(pg) and "Trator Teste" in txt(pg), "alerta de revisão vencida")
+    pg.click("[data-maq] >> nth=0"); pg.click("[data-delreg] >> nth=0"); ok("Registro excluído" in pg.inner_text("#toast"), "excluir registro")
+    pg.click("[data-baixar]"); ok("Baixada" in txt(pg) and pg.query_selector("[data-reg=horimetro]") is None, "baixa: sai dos registros")
+    pg.click("#abas [data-tab=registrar]"); ok("Nenhuma máquina ativa" in txt(pg) or "Teste" not in pg.inner_html("#r-maq"), "máquina baixada não aparece em Registrar")
+    pg.click("#abas [data-tab=ajustes]"); pg.click("[data-limpar]"); pg.click("[data-demo]")
+    pg.click("#abas [data-tab=frota]"); t = txt(pg); ok("5" in t and "Revisão vencida" in t and "Revisão próxima" in t, "demo: 5 máquinas com situações de revisão")
+    pg.click("#abas [data-tab=alertas]"); t = txt(pg); ok("vencida há 15 h" in t and "Revisão em 2 h" in t and "Sem leitura há 41 dias" in t, "alertas do demo: vencida 15 h, em 2 h, sem leitura 41 dias")
+    pg.click("#abas [data-tab=frota]"); pg.fill("#busca", "John Deere"); pg.click("[data-maq]"); t = txt(pg); ok("10,9 L/h" in t and "R$ 61,52" in t, "trator do demo: 10,9 L/h e R$ 61,52 por hora")
+    pg.click("[data-voltar]"); pg.fill("#busca", "Caminhão"); pg.click("[data-maq]"); t = txt(pg); ok("8,2 km/L" in t and "188.200 km" in t, "caminhão em km: 8,2 km/L")
+    with pg.expect_download() as d: pg.click("#abas [data-tab=ajustes]"); pg.click("[data-csv=maquinas]")
+    csv = open(d.value.path(), encoding="utf-8-sig").read(); ok(csv.startswith('"Máquina"') and "Colheitadeira" in csv and ";" in csv.splitlines()[0], "CSV das máquinas")
+    with pg.expect_download() as d: pg.click("[data-csv=registros]")
+    ok("Revisão de 300 h" in open(d.value.path(), encoding="utf-8-sig").read(), "CSV dos registros")
+    pg.reload(); pg.wait_for_selector("#app *"); ok("Trator John Deere" in txt(pg), "dados persistem")
+    ctx.close()
+
+    api("/__reset")
+    cd = b.new_context(viewport={"width": 390, "height": 844}); cfg(cd); d = abrir(cd)
+    ok("Entrar" in txt(d) and d.is_hidden("#sync"), "nuvem: abre no login")
+    d.fill("#l-email", "dono@fazenda.com"); d.fill("#l-senha", "senha123"); d.click("[data-entrar]"); d.wait_for_selector("#abas:visible")
+    maq(d, "Trator Nuvem", ini="500"); reg(d, "abastecimento", "Trator Nuvem", leitura="520", litros="90", valor="560"); sync_ok(d)
+    db = api("/__dump")["db"]; ok(len(db["maquinas"]) == 1 and len(db["registros"]) == 1, "dono: máquina e registro no servidor")
+    cc = b.new_context(viewport={"width": 390, "height": 844}); cfg(cc); c = abrir(cc)
+    c.fill("#l-email", "campo@fazenda.com"); c.fill("#l-senha", "senha123"); c.click("[data-entrar]"); c.wait_for_selector("#abas:visible"); sync_ok(c)
+    ok("Trator Nuvem" in txt(c) and c.query_selector("[data-novamaq]") is None, "operador: vê a máquina, mas não cadastra")
+    c.click("[data-maq]"); t = txt(c); ok("Custos" not in t and "R$" not in t and c.query_selector("[data-reg=manutencao]") is None and c.query_selector("[data-editarmaq]") is None, "operador: sem custos, sem manutenção, sem editar")
+    c.click("[data-reg=abastecimento]"); ok("manutenção" not in c.inner_html("#r-tipo").lower() and c.query_selector("#r-valor") is None, "operador: sem tipo manutenção e sem campo de valor")
+    cc.set_offline(True); c.fill("#r-leit", "560"); c.fill("#r-litros", "200"); c.click("[data-salvarreg]"); c.wait_for_timeout(1200)
+    ok("a enviar" in c.inner_text("#sync") or "Sem internet" in c.inner_text("#sync"), "operador offline: abastecimento na fila")
+    cc.set_offline(False); c.click("#sync"); sync_ok(c)
+    ok(any(r["litros"] == 200 for r in api("/__dump")["db"]["registros"].values()), "volta o sinal: abastecimento enviado")
+    d.click("#abas [data-tab=ajustes]"); d.click("[data-sync]"); sync_ok(d); d.click("#abas [data-tab=frota]"); d.click("[data-maq]"); ok("560 h" in txt(d), "dono recebeu a leitura do operador (560 h)")
+    api("/__expire?email=campo@fazenda.com"); reg(c, "horimetro", "Trator Nuvem", leitura="570"); c.click("#sync"); sync_ok(c)
+    ok(any(r["leitura"] == 570 for r in api("/__dump")["db"]["registros"].values()), "token expirado: renovou e enviou")
+    c.evaluate("(()=>{var D=Frota.D();var id='bbbbbbbb-0000-0000-0000-000000000009';D.registros.push({id:id,propriedade_id:D.sess.perfil.propriedade_id,maquina_id:D.maquinas[0].id,tipo:'manutencao',data:'2026-12-20',leitura:0,litros:0,valor:0,subtipo:'corretiva',descricao:'Fraude',proxima:0,responsavel:'',obs:'',deleted:false,updated_at:''});D.outbox.push({t:'registros',id:id});Frota.salvar()})()")
+    c.click("#sync"); c.wait_for_function("document.querySelector('#sync').textContent.indexOf('Erro')===0", timeout=8000)
+    ok(not any(r["descricao"] == "Fraude" for r in api("/__dump")["db"]["registros"].values()), "servidor nega manutenção feita por operador")
+    d.click("#abas [data-tab=ajustes]"); d.click("[data-sair]"); ok("Entrar" in txt(d), "sair volta ao login")
+    d.click("[data-local]"); ok("Cadastre a primeira máquina" in txt(d), "modo local a partir do login")
+    b.close()
+for pr in procs: pr.terminate()
+print("\nERROS JS:", errs); print("FALHAS:", falhas)
